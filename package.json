@@ -1,0 +1,33 @@
+{
+  "name": "misra-workbench",
+  "displayName": "MisraWorkbench — MISRA/CERT Compliance",
+  "description": "Orchestrate cppcheck/clang-tidy into VS Code diagnostics and maintain a MISRA-DEVIATION register with expiry tracking for audits.",
+  "version": "0.1.0",
+  "publisher": "MohamedHakeem",
+  "license": "MIT",
+  "repository": { "type": "git", "url": "https://github.com/Mo-Hakeem/misra-workbench.git" },
+  "keywords": ["misra", "cert", "cppcheck", "clang-tidy", "compliance", "deviation", "sarif"],
+  "engines": { "vscode": "^1.85.0" },
+  "categories": ["Other", "Testing"],
+  "activationEvents": [],
+  "main": "./out/extension.js",
+  "contributes": {
+    "commands": [
+      { "command": "misra.scan", "title": "MisraWorkbench: Run Compliance Scan", "icon": "$(shield)" },
+      { "command": "misra.register", "title": "MisraWorkbench: Show Deviation Register", "icon": "$(list-unordered)" },
+      { "command": "misra.exportRegister", "title": "MisraWorkbench: Export Deviation Register", "icon": "$(save)" },
+      { "command": "misra.tools", "title": "MisraWorkbench: Detect Checkers", "icon": "$(wrench)" }
+    ],
+    "configuration": {
+      "title": "MisraWorkbench",
+      "properties": {
+        "misra.cppcheckPath": { "type": "string", "default": "cppcheck", "description": "cppcheck executable" },
+        "misra.clangTidyPath": { "type": "string", "default": "clang-tidy", "description": "clang-tidy executable" },
+        "misra.enableCppcheck": { "type": "boolean", "default": true },
+        "misra.enableClangTidy": { "type": "boolean", "default": false, "description": "Requires compile_commands.json (see embedded-compiledb)" }
+      }
+    }
+  },
+  "scripts": { "vscode:prepublish": "npm run compile", "compile": "tsc -p ./", "watch": "tsc -watch -p ./", "test": "npm run compile && node --test test/" },
+  "devDependencies": { "@types/node": "^20.0.0", "@types/vscode": "^1.85.0", "typescript": "^5.4.0" }
+}
