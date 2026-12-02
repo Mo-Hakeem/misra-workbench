@@ -73,6 +73,8 @@ function which(cmd: string): Promise<boolean> {
   });
 }
 
+export interface CheckerResult { findings: Finding[]; error?: string; addonActive?: boolean }
+
 export async function detectTools(cppcheckPath = 'cppcheck', clangTidyPath = 'clang-tidy') {
   return {
     cppcheck: await which(cppcheckPath),
@@ -81,42 +83,98 @@ export async function detectTools(cppcheckPath = 'cppcheck', clangTidyPath = 'cl
 }
 
 // cppcheck --xml writes XML to stderr on Windows; check both streams.
-export function runCppcheck(root: string, exe = 'cppcheck'): Promise<{ findings: Finding[]; error?: string }> {
-  return new Promise((resolve) => {
-    cp.execFile(exe,
-      ['--enable=warning,style,performance,portability', '--xml', '--xml-version=2', '.'],
-      { cwd: root, timeout: 300000, maxBuffer: 64 * 1024 * 1024 },
-      (err, stdout, stderr) => {
-        const xml = stdout.includes('<results') ? stdout : stderr;
-        if (!xml.includes('<results')) {
-          resolve({ findings: [], error: err ? String(err.message ?? err) : 'cppcheck produced no XML' });
-          return;
-        }
-        const findings: Finding[] = [];
-        const errRe = /<error\s+([^>]*)>([\s\S]*?)<\/error>/g;
-        let m: RegExpExecArray | null;
-        const attr = (s: string, k: string) =>
-          new RegExp(`${k}="([^"]*)"`).exec(s)?.[1] ?? '';
-        while ((m = errRe.exec(xml))) {
-          const attrs = m[1];
-          const locRe = /<location\s+([^>]*?)\/>|<location\s+([^>]*?)>/g;
-          let lm: RegExpExecArray | null;
-          let file = '', line = 0;
-          while ((lm = locRe.exec(m[2]))) {
-            const attrs = lm[1] ?? lm[2] ?? '';
-            file = attr(attrs, 'file'); line = parseInt(attr(attrs, 'line') || '0', 10);
-            break;
-          }
-          findings.push({
-            tool: 'cppcheck', rule: attr(attrs, 'id'),
-            severity: attr(attrs, 'severity') || 'note',
-            file: path.isAbsolute(file) ? file : path.join(root, file),
-            line, msg: attr(attrs, 'msg').replace(/&apos;/g, "'").replace(/&quot;/g, '"').replace(/&lt;/g, '<').replace(/&gt;/g, '>').replace(/&amp;/g, '&'),
-          });
-        }
-        resolve({ findings });
+// Tries --addon=misra first (MISRA C:2012 rule IDs), falls back to plain.
+export function runCppcheck(root: string, exe = 'cppcheck'): Promise<CheckerResult> {
+  const baseArgs = ['--enable=warning,style,performance,portability',
+                    '--xml', '--xml-version=2'];
+  const runOnce = (extra: string[]): Promise<string | null> =>
+    new Promise((res) => {
+      cp.execFile(exe, [...extra, ...baseArgs, '.'],
+        { cwd: root, timeout: 300000, maxBuffer: 64 * 1024 * 1024 },
+        (_err, stdout, stderr) => {
+          const xml = stdout.includes('<results') ? stdout : stderr;
+          res(xml.includes('<results') ? xml : null);
+        });
+    });
+  const parseFindings = (xml: string): Finding[] => {
+    const findings: Finding[] = [];
+    const errRe = /<error\s+([^>]*)>([\s\S]*?)<\/error>/g;
+    let m: RegExpExecArray | null;
+    const attr = (s: string, k: string) =>
+      new RegExp(`${k}="([^"]*)"`).exec(s)?.[1] ?? '';
+    while ((m = errRe.exec(xml))) {
+      const attrs = m[1];
+      const locRe = /<location\s+([^>]*?)\/>|<location\s+([^>]*?)>/g;
+      let lm: RegExpExecArray | null;
+      let file = '', line = 0;
+      while ((lm = locRe.exec(m[2]))) {
+        const la = lm[1] ?? lm[2] ?? '';
+        file = attr(la, 'file'); line = parseInt(attr(la, 'line') || '0', 10);
+        break;
+      }
+      findings.push({
+        tool: 'cppcheck', rule: attr(attrs, 'id'),
+        severity: attr(attrs, 'severity') || 'note',
+        file: path.isAbsolute(file) ? file : path.join(root, file),
+        line, msg: attr(attrs, 'msg').replace(/&apos;/g, "'").replace(/&quot;/g, '"').replace(/&lt;/g, '<').replace(/&gt;/g, '>').replace(/&amp;/g, '&'),
       });
-  });
+    }
+    return findings;
+  };
+  return (async () => {
+    try {
+      let xml = await runOnce(['--addon=misra']);
+      if (xml === null) xml = await runOnce([]);
+      if (xml === null) return { findings: [], error: 'cppcheck produced no XML' };
+      const findings = parseFindings(xml);
+      return { findings, addonActive: findings.some((f) => f.rule.startsWith('misra')) };
+    } catch (e) {
+      return { findings: [], error: String(e) };
+    }
+  })();
+}
+
+// clang-tidy over compile_commands.json entries (needs embedded-compiledb output).
+export function runClangTidy(root: string, exe = 'clang-tidy',
+                             limit = 100, configFile?: string): Promise<CheckerResult> {
+  const db = path.join(root, 'compile_commands.json');
+  if (!fs.existsSync(db)) {
+    return Promise.resolve({ findings: [], error: 'no compile_commands.json — run CompileDB: Generate first' });
+  }
+  let entries: { file?: string; directory?: string; arguments?: string[] }[];
+  try { entries = JSON.parse(fs.readFileSync(db, 'utf8')); }
+  catch (e) { return Promise.resolve({ findings: [], error: `bad compile DB: ${e}` }); }
+  const findings: Finding[] = [];
+  const runOne = (file: string, cwd: string): Promise<void> =>
+    new Promise((res) => {
+      const args = [file, '-quiet'];
+      if (configFile) args.push(`--config-file=${configFile}`);
+      cp.execFile(exe, args, { cwd, timeout: 120000, maxBuffer: 16 * 1024 * 1024 },
+        (_e, stdout, stderr) => {
+          const text = stdout + '\n' + stderr;
+          const lineRe = /([^:\n]+\.(?:c|cpp|cc|cxx|h|hpp)):(\d+):(\d+):\s*(warning|error):\s*(.+?)\s*\[([\w.-]+)\]/g;
+          let m: RegExpExecArray | null;
+          while ((m = lineRe.exec(text))) {
+            findings.push({
+              tool: 'clang-tidy', rule: m[6], severity: m[4],
+              file: path.isAbsolute(m[1]) ? m[1] : path.join(cwd, m[1]),
+              line: parseInt(m[2], 10), msg: m[5].trim(),
+            });
+          }
+          res();
+        });
+    });
+  return (async () => {
+    let processed = 0;
+    for (const e of entries) {
+      if (processed >= limit || findings.length > 5000) break;
+      const file = e.file;
+      if (!file || !fs.existsSync(file)) continue;
+      processed++;
+      await runOne(file, e.directory && fs.existsSync(e.directory) ? e.directory : root);
+    }
+    return { findings };
+  })();
 }
 
 export interface DiagEntry {

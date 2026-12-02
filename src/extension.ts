@@ -3,7 +3,7 @@ import * as fs from 'fs';
 import * as path from 'path';
 import {
   scanDeviations, registerMarkdown, registerCsv,
-  detectTools, runCppcheck, findingsToDiagnostics,
+  detectTools, runCppcheck, runClangTidy, findingsToDiagnostics,
 } from './misra';
 
 let diagnostics: vscode.DiagnosticCollection;
@@ -27,10 +27,10 @@ async function scan() {
     if (!tools.cppcheck) {
       results.push('cppcheck: not found');
     } else {
-      const { findings, error } = await runCppcheck(root, cfg.get<string>('cppcheckPath', 'cppcheck'));
+      const { findings, error, addonActive } = await runCppcheck(root, cfg.get<string>('cppcheckPath', 'cppcheck'));
       if (error) results.push(`cppcheck: ${error}`);
       else {
-        results.push(`cppcheck: ${findings.length} findings`);
+        results.push(`cppcheck: ${findings.length} findings${addonActive ? ' (MISRA addon active)' : ' (MISRA addon inactive — install misra.py addon for MISRA rule IDs)'}`);
         const byUri = new Map<string, vscode.Diagnostic[]>();
         for (const f of findingsToDiagnostics(findings)) {
           const sev = f.severity === 'error' ? vscode.DiagnosticSeverity.Error
@@ -50,7 +50,27 @@ async function scan() {
     }
   }
   if (cfg.get<boolean>('enableClangTidy', false)) {
-    results.push('clang-tidy: enabled but not yet wired (needs compile_commands.json runner)');
+    if (!tools['clang-tidy']) {
+      results.push('clang-tidy: not found');
+    } else {
+      const { findings, error } = await runClangTidy(root, cfg.get<string>('clangTidyPath', 'clang-tidy'));
+      if (error) results.push(`clang-tidy: ${error}`);
+      else {
+        results.push(`clang-tidy: ${findings.length} findings`);
+        const byUri = new Map<string, vscode.Diagnostic[]>();
+        for (const f of findingsToDiagnostics(findings)) {
+          const sev = f.severity === 'error' ? vscode.DiagnosticSeverity.Error
+            : f.severity === 'warning' ? vscode.DiagnosticSeverity.Warning
+            : vscode.DiagnosticSeverity.Information;
+          const d = new vscode.Diagnostic(new vscode.Range(f.line, 0, f.line, 0), f.message, sev);
+          d.source = f.source;
+          const arr = byUri.get(f.uri) ?? [];
+          arr.push(d);
+          byUri.set(f.uri, arr);
+        }
+        for (const [uri, diags] of byUri) diagnostics.set(vscode.Uri.parse(uri), diags);
+      }
+    }
   }
   vscode.window.showInformationMessage(`MisraWorkbench scan: ${results.join('; ')}`);
 }
